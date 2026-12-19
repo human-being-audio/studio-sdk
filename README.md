@@ -43,3 +43,10 @@ Then in your plugin repo:
 ```sh
 ./scripts/sync-from-monorepo.sh /path/to/human-being-audio
 ```
+
+## Licensing & Templates
+
+- `studio-sdk` is dual-licensed by Human Being Audio: open-source under `GPL-3.0-or-later` (see [LICENSE](LICENSE)), and licensed directly by Human Being Audio for its own commercial and source-available standalone plugins (paired with JUCE Starter/Indie/Pro).
+- Reusable license templates for standalone HBA plugins live in `templates/`:
+  - `templates/LICENSE-PolyForm-Noncommercial-1.0.0.md` — Source-available / non-commercial plugin code (free to compile, inspect, and learn from personally; commercial use and cloning reserved for Human Being Audio).
+  - `templates/LICENSE-MODEL-Noncommercial.md` — Non-Commercial + No-Distillation neural model weights license for Hugging Face repositories.
