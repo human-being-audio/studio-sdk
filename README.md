@@ -47,6 +47,12 @@ Then in your plugin repo:
 ## Licensing & Templates
 
 - `studio-sdk` is dual-licensed by Human Being Audio: open-source under `GPL-3.0-or-later` (see [LICENSE](LICENSE)), and licensed directly by Human Being Audio for its own commercial and source-available standalone plugins (paired with JUCE Starter/Indie/Pro).
-- Reusable license templates for standalone HBA plugins live in `templates/`:
+- Standard standalone repo layout (for all 2027+ standalone HBA plugins):
+  - `product.json` — canonical slug, bundle ID, plugin code, license, and stage (`development` until release)
+  - `AGENTS.md` — concise repo invariants, build/test commands, and context pointers (from `templates/AGENTS-standalone.md`)
+  - `docs/research/<plan>.md` — agent-executable research plans with frozen baselines and quantitative completion gates
+  - `LICENSE` + `LICENSE-MODEL.md` — code license separated cleanly from Hugging Face model weights license
+- Reusable templates live in `templates/`:
+  - `templates/AGENTS-standalone.md` — Standard `AGENTS.md` for standalone HBA plugin repos.
   - `templates/LICENSE-PolyForm-Noncommercial-1.0.0.md` — Source-available / non-commercial plugin code (free to compile, inspect, and learn from personally; commercial use and cloning reserved for Human Being Audio).
   - `templates/LICENSE-MODEL-Noncommercial.md` — Non-Commercial + No-Distillation neural model weights license for Hugging Face repositories.
