@@ -1,0 +1,80 @@
+{
+  "version": 6,
+  "cmakeMinimumRequired": { "major": 3, "minor": 25, "patch": 0 },
+  "configurePresets": [
+    {
+      "name": "base",
+      "hidden": true,
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/${presetName}",
+      "cacheVariables": { "CMAKE_EXPORT_COMPILE_COMMANDS": "ON",
+        "CMAKE_PROJECT_TOP_LEVEL_INCLUDES": "${sourceDir}/../../cmake/StudioQuality.cmake" }
+    },
+    {
+      "name": "engine",
+      "inherits": "base",
+      "displayName": "Core, engine and offline tools (no JUCE or Visage)",
+      "cacheVariables": { "CMAKE_BUILD_TYPE": "RelWithDebInfo", "HBA_ENGINE_ONLY": "ON" }
+    },
+    {
+      "name": "dev",
+      "inherits": "base",
+      "displayName": "Native development build",
+      "cacheVariables": { "CMAKE_BUILD_TYPE": "RelWithDebInfo", "CMAKE_OSX_ARCHITECTURES": "", "CMAKE_OSX_SYSROOT": "macosx" }
+    },
+    {
+      "name": "rtsan",
+      "displayName": "Ubuntu DSP with LLVM RealtimeSanitizer",
+      "inherits": "base",
+      "condition": { "type": "equals", "lhs": "${hostSystemName}", "rhs": "Linux" },
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "CMAKE_CXX_COMPILER": "clang++-22",
+        "CMAKE_C_COMPILER": "clang-22",
+        "CMAKE_CXX_FLAGS": "-fsanitize=realtime",
+        "HBA_RTSAN": "ON"
+      }
+    },
+    {
+      "name": "assertions",
+      "inherits": "base",
+      "displayName": "The editor with assertions on (Debug: every other preset defines NDEBUG)",
+      "cacheVariables": { "CMAKE_BUILD_TYPE": "Debug", "CMAKE_OSX_ARCHITECTURES": "", "CMAKE_OSX_SYSROOT": "macosx" }
+    },
+    {
+      "name": "release",
+      "inherits": "base",
+      "displayName": "Release build",
+      "cacheVariables": { "CMAKE_BUILD_TYPE": "Release", "CMAKE_OSX_ARCHITECTURES": "arm64;x86_64" }
+    },
+    {
+      "name": "ci",
+      "inherits": "base",
+      "displayName": "CI check build (Release, no LTO)",
+      "cacheVariables": { "CMAKE_BUILD_TYPE": "Release", "HBA_LTO": "OFF" }
+    }
+  ],
+  "buildPresets": [
+    { "name": "lint", "configurePreset": "dev", "targets": ["studio-lint"] },
+    { "name": "rtsan", "configurePreset": "rtsan", "targets": ["realtime-engine"] },
+    { "name": "assertions", "configurePreset": "assertions", "targets": ["editor-harness"] },
+    { "name": "engine", "configurePreset": "engine" },
+    { "name": "dev", "configurePreset": "dev" },
+    { "name": "release", "configurePreset": "release" },
+    { "name": "ci", "configurePreset": "ci" }
+  ],
+  "testPresets": [
+    { "name": "tests", "hidden": true, "output": { "outputOnFailure": true, "outputJUnitFile": "junit.xml" },
+      "execution": { "timeout": 60 } },
+    { "name": "tests-rtsan", "hidden": true, "inherits": "tests", "configurePreset": "rtsan",
+      "filter": { "include": { "label": "^realtime$" } }, "execution": { "noTestsAction": "error", "jobs": 4 } },
+    { "name": "tests-assertions", "hidden": true, "inherits": "tests", "configurePreset": "assertions",
+      "filter": { "include": { "name": "^ui\\.script\\." } }, "execution": { "noTestsAction": "error", "jobs": 4 } },
+    { "name": "tests-assertions-2x", "hidden": true, "inherits": "tests-assertions",
+      "environment": { "HBA_DISPLAY_SCALE": "2" } },
+    { "name": "tests-engine", "hidden": true, "inherits": "tests", "configurePreset": "engine" },
+    { "name": "tests-dev", "hidden": true, "inherits": "tests", "configurePreset": "dev" },
+    { "name": "tests-release", "hidden": true, "inherits": "tests", "configurePreset": "release" },
+    { "name": "tests-ci", "hidden": true, "inherits": "tests", "configurePreset": "ci" }
+  ]
+}

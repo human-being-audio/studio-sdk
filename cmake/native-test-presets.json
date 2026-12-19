@@ -1,0 +1,43 @@
+{
+  "version": 6,
+  "include": ["native-presets.json"],
+  "testPresets": [
+    { "name": "rtsan", "inherits": "tests-rtsan" },
+    { "name": "assertions", "inherits": "tests-assertions" },
+    { "name": "assertions-2x", "inherits": "tests-assertions-2x" },
+    { "name": "engine", "inherits": "tests-engine", "execution": { "jobs": 4 } },
+    { "name": "dev", "inherits": "tests-dev", "execution": { "jobs": 4 } },
+    { "name": "release", "inherits": "tests-release", "execution": { "jobs": 4 } },
+    { "name": "ci", "inherits": "tests-ci", "execution": { "jobs": 4 } }
+  ],
+  "workflowPresets": [
+    {
+      "name": "rtsan",
+      "displayName": "Build and check the instrumented DSP",
+      "steps": [
+        { "type": "configure", "name": "rtsan" },
+        { "type": "build", "name": "rtsan" },
+        { "type": "test", "name": "rtsan" }
+      ]
+    },
+    {
+      "name": "assertions",
+      "displayName": "Run the editor's scripted sessions with assertions on, at a display's scale of 1 and 2",
+      "steps": [
+        { "type": "configure", "name": "assertions" },
+        { "type": "build", "name": "assertions" },
+        { "type": "test", "name": "assertions" },
+        { "type": "test", "name": "assertions-2x" }
+      ]
+    },
+    {
+      "name": "check",
+      "displayName": "Build and test this product",
+      "steps": [
+        { "type": "configure", "name": "dev" },
+        { "type": "build", "name": "dev" },
+        { "type": "test", "name": "dev" }
+      ]
+    }
+  ]
+}

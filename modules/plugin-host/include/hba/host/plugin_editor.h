@@ -1,0 +1,362 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Shared JUCE AudioProcessorEditor + About overlay hosting an embedded VisageSurface.
+#pragma once
+
+#include <hba/host/about_page.h>
+#include <hba/host/accessible_controls.h>
+#include <hba/host/editor_scale.h>
+#include <hba/host/preset_library.h>
+#include <hba/host/tuning.h>
+#include <hba/host/visage_surface.h>
+#include <hba/kit/model.h>
+#include <hba/ui/editor_size.h>
+#include <hba/ui/preset_menu.h>
+#include <juce_audio_processors/juce_audio_processors.h>
+
+#include <cstddef>
+#include <cstdint>
+#include <functional>
+#include <memory>
+#include <optional>
+#include <type_traits>
+
+namespace hba::host {
+
+// The kit model an open editor draws, or null for an editor drawn from another model. The tests every product runs
+// (modules/plugin-host/tests) reach it through this and edit as a player does.
+class KitModelHost {
+  public:
+    virtual hba::kit::Model* kitModel() = 0;
+
+  protected:
+    ~KitModelHost() = default;
+};
+
+// Message thread only. ModelT is built from the processor, supplies presets(), isSlotB(), savePreset(), copyAB()
+// and loadPreset(index), and takes the host's preset menu (openHostPresetMenu); a kit model also takes the size
+// hooks (editorScale, openEditorSizeMenu) its top bar offers. ViewT, the product's ui::Editor, is built from (model,
+// showAbout callback) and supplies rootFrame(), attach(nativeHandle, width, height), detach() and setSize(width,
+// height), plus eventFd() and dispatchEvents() on Linux; it forwards them to the hba::ui::StudioEditorWindow it hosts
+// (a kit editor's Shell::host()), which implements every one.
+//
+// The editor is drawn at `design` and shown at a scale (hba/ui/editor_size.h). It opens at the scale the session
+// saved, else at the product's size for new instances, else at the largest step up to 100 % that fits the screen;
+// whichever it is, never larger than that screen holds. A size the player picks from the menu goes into the session
+// and becomes the product's size for new instances; one they drag the corner to goes into the session.
+template <typename ProcessorT, typename ModelT, typename ViewT>
+class StudioPluginEditor : public juce::AudioProcessorEditor, public KitModelHost {
+  public:
+    StudioPluginEditor(ProcessorT& owner, hba::ui::EditorDesign design, std::uint32_t backgroundArgb,
+                       const StudioAboutConfig& about)
+        : AudioProcessorEditor(owner), model_(owner), sessionHooked_(hookSession(model_, owner)),
+          view_(model_, [this] { showAbout(); }), controls_(view_.rootFrame(), owner), about_(about),
+          backgroundArgb_(backgroundArgb), session_(sessionTree(owner)), design_(design.extent),
+          scaleDefault_(owner.getName()) {
+#if JUCE_WINDOWS
+        nativeHost_.onNativeResize = [this](int width, int height) {
+            if (width <= 0 || height <= 0)
+                return;
+            if (attachedTo_ != nullptr)
+                view_.setSize(width, height);
+            else
+                attachWhenOnScreen();
+        };
+#endif
+        nativeHost_.setComponentID("instrumentSurface");
+        addAndMakeVisible(nativeHost_);
+        addAndMakeVisible(controls_);
+        addChildComponent(about_);
+        model_.openHostPresetMenu = [this](visage::Frame& anchor) { openPresetMenu(anchor); };
+        about_.onClosed = [this] {
+            controls_.setVisible(true);
+            nativeHost_.setVisible(true);
+            attachWhenOnScreen();
+        };
+        if constexpr (requires { model_.setDragSource(this); })
+            model_.setDragSource(this);
+        if constexpr (requires { model_.openEditorSizeMenu; }) {
+            model_.editorScale = [this] { return scale(); };
+            model_.openEditorSizeMenu = [this](visage::Frame& anchor) { openSizeMenu(anchor); };
+        }
+        static_assert(
+            !requires { owner.presets; } || requires { owner.programs.select(0); },
+            "Declare a public `hba::host::HostPrograms programs{*this, presets};` right after the "
+            "processor's presets (hba/host/host_programs.h): the host's program list and the library's "
+            "file actions come from it.");
+        if constexpr (requires {
+                          owner.programs.select(0);
+                          model_.presetFiles;
+                      }) {
+            programRoute_.emplace(owner.programs, [this](int index) { model_.loadPreset(index); });
+            presetLibrary_.emplace(owner.programs, model_, *this);
+        }
+        if constexpr (requires {
+                          owner.tuning.reset();
+                          model_.tuning;
+                      }) {
+            tuningFiles_.emplace(owner.tuning, model_, *this);
+        }
+        setOpaque(true);
+        setResizable(true, true);
+        const auto smallest = hba::ui::scaledExtent(design_, hba::ui::kMinEditorScale);
+        const auto largest = hba::ui::scaledExtent(design_, hba::ui::kMaxEditorScale);
+        setResizeLimits(smallest.width, smallest.height, largest.width, largest.height);
+        getConstrainer()->setFixedAspectRatio(static_cast<double>(design_.width) / static_cast<double>(design_.height));
+        showAtScale(openingScale());
+        settingSize_ = false;
+    }
+
+    ~StudioPluginEditor() override {
+#if JUCE_WINDOWS
+        nativeHost_.onNativeResize = {};
+#endif
+        if constexpr (requires { model_.openEditorSizeMenu; }) {
+            model_.editorScale = {};
+            model_.openEditorSizeMenu = {};
+        }
+        tuningFiles_.reset();
+        presetLibrary_.reset();
+        programRoute_.reset();
+        detachView();
+    }
+
+    hba::kit::Model* kitModel() override {
+        if constexpr (std::is_base_of_v<hba::kit::Model, ModelT>)
+            return &model_;
+        else
+            return nullptr;
+    }
+
+    void paint(juce::Graphics& g) override { g.fillAll(juce::Colour(backgroundArgb_)); }
+
+    void resized() override {
+        nativeHost_.setBounds(getLocalBounds());
+        controls_.setBounds(getLocalBounds());
+        about_.setBounds(getLocalBounds());
+#if !JUCE_WINDOWS
+        if (attachedTo_ != nullptr)
+            view_.setSize(getWidth(), getHeight());
+#endif
+        // Any size not set here is the player's: a corner drag, or the host's window edge.
+        // A host that ignores the size limits (a 0 x 0 window) leaves the kept size as it was.
+        if (!settingSize_ && hba::ui::isEditorScale(scale()))
+            setSessionEditorScale(session_, scale());
+    }
+
+    // The scale the editor is shown at: 1 is its design size.
+    double scale() const { return static_cast<double>(getWidth()) / static_cast<double>(design_.width); }
+
+    void parentHierarchyChanged() override { attachWhenOnScreen(); }
+
+    void showAbout() {
+        if (about_.isVisible())
+            return;
+        controls_.setVisible(false);
+        nativeHost_.setVisible(false);
+        about_.open();
+    }
+
+  protected:
+    // The work area (the screen less its system bars) of the screen around `point`, in the editor's logical pixels.
+    static hba::ui::EditorExtent workAreaAround(juce::Point<float> point) {
+        const auto& displays = juce::Desktop::getInstance().getDisplays();
+        const auto* display = displays.getDisplayForPoint(point);
+        if (display == nullptr)
+            display = displays.getPrimaryDisplay();
+        if (display == nullptr)
+            return hba::ui::kSmallestWorkArea;
+        const auto area = display->userBounds.toNearestInt();
+        return {area.getWidth(), area.getHeight()};
+    }
+
+    // The editor opens where the player just double-clicked the plug-in, so on the screen under the pointer.
+    double openingScale() const {
+        const auto workArea = workAreaAround(juce::Desktop::getInstance().getMainMouseSource().getScreenPosition());
+        auto kept = sessionEditorScale(session_);
+        if (!kept)
+            kept = scaleDefault_.get();
+        if (kept && hba::ui::fitsWorkArea(hba::ui::scaledExtent(design_, *kept), workArea))
+            return *kept;
+        return hba::ui::openingPercent(design_, workArea) / 100.0;
+    }
+
+    void showAtScale(double s) {
+        const auto extent = hba::ui::scaledExtent(design_, s);
+        const juce::ScopedValueSetter<bool> setting(settingSize_, true);
+        setSize(extent.width, extent.height);
+    }
+
+    void chooseScale(double s) {
+        showAtScale(s);
+        setSessionEditorScale(session_, s);
+        scaleDefault_.set(s);
+    }
+
+    void openSizeMenu(visage::Frame& anchor) {
+        juce::PopupMenu menu;
+        const int now = juce::roundToInt(scale() * 100.0);
+        for (std::size_t i = 0; i < hba::ui::kEditorScalePercents.size(); ++i) {
+            const int percent = hba::ui::kEditorScalePercents[i];
+            menu.addItem(static_cast<int>(i) + 1, juce::String(percent) + "%", true, percent == now);
+        }
+        const auto area = controlBounds(anchor, view_.rootFrame(), getWidth());
+        menu.showMenuAsync(
+            juce::PopupMenu::Options().withTargetComponent(this).withTargetScreenArea(localAreaToGlobal(area)),
+            [editor = juce::Component::SafePointer<StudioPluginEditor>(this)](int selection) {
+                if (!editor || selection <= 0)
+                    return;
+                editor->chooseScale(hba::ui::kEditorScalePercents[static_cast<std::size_t>(selection - 1)] / 100.0);
+            });
+    }
+
+    // A product's own preset-level items (starting points), between the presets and Mutate: added with ids
+    // from firstId up, and handed back to presetAction as id - firstId.
+    virtual void addPresetActions(juce::PopupMenu& /*menu*/, int /*firstId*/) {}
+    virtual void presetAction(int /*index*/) {}
+
+    void openPresetMenu(visage::Frame& anchor) {
+        // Item ids: preset index + 1 (JUCE reserves 0 for "dismissed"), then count + 1 / count + 2, Mutate at
+        // count + 3, then the product's actions.
+        juce::PopupMenu menu;
+        const auto presets = model_.presets();
+        const int count = static_cast<int>(presets.size());
+        hba::ui::forEachPresetGroup(presets, [&](const auto& category, std::size_t first, std::size_t last) {
+            juce::PopupMenu group;
+            for (std::size_t i = first; i < last; ++i)
+                group.addItem(static_cast<int>(i) + 1, juce::String::fromUTF8(presets[i].name.c_str()));
+            menu.addSubMenu(juce::String::fromUTF8(category.c_str()), group);
+        });
+        menu.addSeparator();
+        const int mutateId = count + 3;
+        const int actionsAt = count + 4;
+        addPresetActions(menu, actionsAt);
+        if constexpr (requires { model_.mutates(); })
+            if (model_.mutates())
+                menu.addItem(mutateId, "Mutate");
+        menu.addSeparator(); // JUCE drops it when no action went in
+        menu.addItem(count + 1, hba::ui::kSaveUserPresetLabel);
+        menu.addItem(count + 2, hba::ui::copyABMenuLabel(model_.isSlotB()));
+        const auto area = controlBounds(anchor, view_.rootFrame(), getWidth());
+        menu.showMenuAsync(
+            juce::PopupMenu::Options().withTargetComponent(this).withTargetScreenArea(localAreaToGlobal(area)),
+            [editor = juce::Component::SafePointer<StudioPluginEditor>(this), count, mutateId,
+             actionsAt](int selection) {
+                if (!editor || selection == 0)
+                    return;
+                if (selection == count + 1)
+                    editor->model_.savePreset();
+                else if (selection == count + 2)
+                    editor->model_.copyAB();
+                else if (selection == mutateId) {
+                    if constexpr (requires { editor->model_.mutate(); })
+                        editor->model_.mutate();
+                } else if (selection >= actionsAt)
+                    editor->presetAction(selection - actionsAt);
+                else
+                    editor->model_.loadPreset(selection - 1);
+            });
+    }
+
+    void attachWhenOnScreen() {
+        auto* peer = getPeer();
+        if (peer == nullptr) {
+            detachView();
+            return;
+        }
+        if (about_.isVisible())
+            return;
+        auto* nativeView = nativeHost_.nativeHandle(peer);
+        if (nativeView == attachedTo_)
+            return;
+
+        detachView();
+        if (nativeView == nullptr)
+            return;
+#if JUCE_WINDOWS
+        // The host can request a different VST3 scale from the desktop DPI.
+        const auto bounds = nativeHost_.clientBounds();
+        if (bounds.isEmpty())
+            return;
+        view_.attach(nativeView, bounds.getWidth(), bounds.getHeight());
+#else
+        view_.attach(nativeView, getWidth(), getHeight());
+#endif
+        attachedTo_ = nativeView;
+#if JUCE_MAC || JUCE_WINDOWS
+        if (dynamic_cast<juce::FileDragAndDropTarget*>(this) != nullptr)
+            nativeHost_.useHostFileDropTarget();
+#endif
+#if JUCE_LINUX
+        // The embedded Visage window owns a separate X11 connection.
+        if (const int fd = view_.eventFd(); fd >= 0)
+            juce::LinuxEventLoop::registerFdCallback(fd, [this](int) { view_.dispatchEvents(); });
+#endif
+    }
+
+    void detachView() {
+#if JUCE_LINUX
+        if (const int fd = view_.eventFd(); fd >= 0)
+            juce::LinuxEventLoop::unregisterFdCallback(fd);
+#endif
+        view_.detach();
+        attachedTo_ = nullptr;
+    }
+
+    // What a kit model reads from the processor itself, wired before the view is built so its pages see it: the
+    // on-render Quality (hba/host/render_quality.h), MPE (hba/host/mpe.h) and the CPU use (hba/host/cpu_load.h). The
+    // hooks hold the processor, which outlives the editor.
+    static bool hookSession(ModelT& model, ProcessorT& owner) {
+        if constexpr (requires {
+                          model.setRenderQuality;
+                          owner.renderQuality.set(0);
+                      }) {
+            model.renderQuality = [&owner] { return owner.renderQuality.step(); };
+            model.setRenderQuality = [&owner](int step) { owner.renderQuality.set(step); };
+        }
+        if constexpr (requires {
+                          model.setMpe;
+                          owner.mpe.set(true);
+                      }) {
+            model.mpe = [&owner] { return owner.mpe.on(); };
+            model.setMpe = [&owner](bool on) { owner.mpe.set(on); };
+        }
+        if constexpr (requires {
+                          model.tuning;
+                          owner.tuning.activeLabel();
+                      }) {
+            model.tuning.label = [&owner] { return owner.tuning.activeLabel(); };
+            model.tuning.status = [&owner] { return owner.tuning.statusSummary(); };
+            model.tuning.hasCustom = [&owner] { return owner.tuning.hasLocalScala(); };
+            model.tuning.mtsOnline = [&owner] { return owner.tuning.hasMtsMaster(); };
+            model.tuning.reset = [&owner] { owner.tuning.reset(); };
+        }
+        if constexpr (requires {
+                          model.cpuLoad;
+                          owner.cpuLoad.load();
+                      })
+            model.cpuLoad = [&owner] { return owner.cpuLoad.load(); };
+        return true;
+    }
+
+    ModelT model_;
+    bool sessionHooked_ = false;
+    // While the editor is open a program the host picks loads as a pick in the library does (one undo step), and
+    // the library's file actions are on offer.
+    std::optional<ProgramRoute> programRoute_;
+    std::optional<PresetLibrary> presetLibrary_;
+    std::optional<TuningFiles> tuningFiles_;
+    VisageSurface nativeHost_; // The embedded renderer must be destroyed before its native parent.
+    ViewT view_;
+    AccessibleControls controls_;
+    StudioAboutPage about_;
+    void* attachedTo_ = nullptr;
+    std::uint32_t backgroundArgb_ = 0xff0b0e13u;
+    juce::ValueTree& session_; // the processor's own tree, which a reloaded session replaces in place
+    hba::ui::EditorExtent design_;
+    EditorScaleDefault scaleDefault_;
+    bool settingSize_ = true; // until the constructor has shown the editor at its opening scale
+
+    JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(StudioPluginEditor)
+};
+
+} // namespace hba::host

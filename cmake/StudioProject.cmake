@@ -1,0 +1,175 @@
+# Top-level setup shared by every studio product. A product's CMakeLists.txt is:
+#
+#   cmake_minimum_required(VERSION 3.25)
+#   set(CMAKE_OSX_DEPLOYMENT_TARGET "12.0" CACHE STRING "Minimum macOS version")
+#   project(<Name> VERSION <x.y.z> LANGUAGES C CXX)
+#   include("${PROJECT_SOURCE_DIR}/../../cmake/StudioProject.cmake")
+#   hba_product_setup(<NS>)            # NS: the product's namespace prefix, e.g. DT for Datum
+#   add_subdirectory(core)             # the product's own JUCE-free targets
+#   add_subdirectory(engine)
+#   hba_product_plugin(<NS> ui plugin) # only when <NS>_BUILD_PLUGIN
+#   hba_product_tests(<NS>)            # tests/, only when <NS>_BUILD_TESTS
+#
+# Options, per product:
+#   <NS>_BUILD_PLUGIN   the interface and plugin (fetches JUCE and Visage). Off under HBA_RTSAN, under
+#                       HBA_ENGINE_ONLY (the shared `engine` preset), and when another project includes the
+#                       product with add_subdirectory.
+#   <NS>_BUILD_TESTS    the tests. Off when another project includes the product.
+#   <NS>_INSTALL_PLUGIN copy the built plugins into ~/Library/Audio/Plug-Ins.
+# The macros run in the caller's scope, so the language settings and Catch's module path reach the
+# product's subdirectories.
+
+# No include_guard: each product's directory scope needs HBA_STUDIO_ROOT, and several products can share
+# one configure. Redefining the macros is harmless.
+set(HBA_STUDIO_ROOT "${CMAKE_CURRENT_LIST_DIR}/..")
+
+include("${CMAKE_CURRENT_LIST_DIR}/CPM.cmake")
+include("${CMAKE_CURRENT_LIST_DIR}/StudioHelpers.cmake")
+include("${CMAKE_CURRENT_LIST_DIR}/StudioDependencies.cmake")
+include(CMakeDependentOption)
+
+macro(hba_product_setup ns)
+    # The engine and UI libraries are linked into loadable plugin modules.
+    set(CMAKE_POSITION_INDEPENDENT_CODE ON)
+    if(APPLE)
+        # Visage's and JUCE's macOS sources are Objective-C++.
+        enable_language(OBJC OBJCXX)
+    endif()
+    set(CMAKE_CXX_STANDARD 20)
+    set(CMAKE_CXX_STANDARD_REQUIRED ON)
+    set(CMAKE_CXX_EXTENSIONS OFF)
+    # Windows: every target, JUCE, Visage and each CPM dependency included, links the C and C++ runtimes statically,
+    # so a plug-in or app needs no Visual C++ Redistributable. The MSVC headers stop a link that mixes in a DLL-runtime
+    # C++ object (LNK2038), and windows-test.ps1 fails an installed binary that imports the runtime.
+    set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+
+    cmake_dependent_option(${ns}_BUILD_PLUGIN "Build the interface and the plugin (fetches JUCE and Visage)" ON
+        "PROJECT_IS_TOP_LEVEL;NOT HBA_RTSAN;NOT HBA_ENGINE_ONLY" OFF)
+    option(${ns}_BUILD_TESTS "Build the tests" ${PROJECT_IS_TOP_LEVEL})
+    option(${ns}_INSTALL_PLUGIN "Copy the plugins into ~/Library/Audio/Plug-Ins after building" OFF)
+
+    # Warnings for the product's own targets only; dependencies keep their own flags.
+    string(TOLOWER "${ns}" _hba_ns)
+    add_library(${_hba_ns}_warnings INTERFACE)
+    target_compile_options(${_hba_ns}_warnings INTERFACE -Wall -Wextra -Wpedantic -Wconversion -Wshadow -Werror)
+    unset(_hba_ns)
+
+    hba_enable_ccache()
+    hba_add_nlohmann_json()
+    add_subdirectory("${HBA_STUDIO_ROOT}/modules/dsp" "${PROJECT_BINARY_DIR}/studio-dsp")
+    add_subdirectory("${HBA_STUDIO_ROOT}/modules/core" "${PROJECT_BINARY_DIR}/studio-core")
+endmacro()
+
+# JUCE, Visage and the shared plugin modules. Call inside `if(<NS>_BUILD_PLUGIN)` when the product
+# declares plugin targets itself; hba_product_plugin does both.
+macro(hba_add_plugin_modules)
+    hba_add_visage()
+    hba_add_juce()
+    hba_add_clap_juce_extensions()
+    hba_add_mts_esp()
+    add_subdirectory("${HBA_STUDIO_ROOT}/modules/visage-ui" "${PROJECT_BINARY_DIR}/studio-visage-ui")
+    add_subdirectory("${HBA_STUDIO_ROOT}/modules/plugin-host" "${PROJECT_BINARY_DIR}/studio-plugin-host")
+endmacro()
+
+macro(hba_product_plugin ns)
+    if(${ns}_BUILD_PLUGIN)
+        hba_add_plugin_modules()
+        foreach(_hba_dir ${ARGN})
+            add_subdirectory(${_hba_dir})
+        endforeach()
+        unset(_hba_dir)
+    endif()
+endmacro()
+
+# Catch2 plus catch_discover_tests, and a CLAP host test for every CLAP the product builds. Call inside
+# `if(<NS>_BUILD_TESTS)` when the product declares its test targets itself; hba_product_tests does both.
+macro(hba_enable_catch2_tests)
+    enable_testing()
+    hba_add_catch2()
+    list(APPEND CMAKE_MODULE_PATH "${Catch2_SOURCE_DIR}/extras")
+    include(Catch)
+    # After the deferred hba_clap_plugins that declares the product's CLAPs, wherever its plug-in is declared.
+    cmake_language(DEFER DIRECTORY "${PROJECT_SOURCE_DIR}" CALL hba_add_clap_host_tests)
+endmacro()
+
+function(hba_add_sealed_plugin_tests)
+    get_property(_hba_sealed DIRECTORY "${PROJECT_SOURCE_DIR}" PROPERTY HBA_SEALED_PLUGINS)
+    foreach(_hba_bundle IN LISTS _hba_sealed)
+        add_test(NAME "${_hba_bundle} isolates its editor classes" COMMAND "${CMAKE_COMMAND}"
+            "-Dbinary=$<TARGET_FILE:${_hba_bundle}>" "-Dproduct=${PROJECT_NAME}"
+            -P "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/CheckVisageClasses.cmake")
+        add_test(NAME "${_hba_bundle} is sealed" COMMAND sh -c "codesign --verify --deep --strict \"$1\" || { echo \
+\"$1 does not verify, so Live will not list it. Build the plug-in again: hba_seal_plugins in cmake/StudioProduct.cmake \
+signs it ad hoc after JUCE's last POST_BUILD step. If it still fails, a step added after that one changed the bundle.\" \
+>&2; exit 1; }" sh "$<TARGET_BUNDLE_DIR:${_hba_bundle}>")
+    endforeach()
+endfunction()
+
+# Every CLAP the product builds plays in a host of the studio's own (modules/plugin-host/testing/clap_probe.cpp), with
+# the checks its plug-in target names in HBA_CLAP_PROBE: --infinite <Parameter>=<value> for a setting whose tail is
+# infinite, --swap <Parameter>=<a>,<b> for a setting whose state load replaces what the audio thread plays.
+function(hba_add_clap_host_tests)
+    get_property(plugins DIRECTORY "${PROJECT_SOURCE_DIR}" PROPERTY HBA_CLAP_TARGETS)
+    if(NOT plugins)
+        return()
+    endif()
+    if(NOT TARGET hba_clap_probe)
+        add_executable(hba_clap_probe "${HBA_STUDIO_ROOT}/modules/plugin-host/testing/clap_probe.cpp")
+        target_compile_features(hba_clap_probe PRIVATE cxx_std_20)
+        target_link_libraries(hba_clap_probe PRIVATE clap-core ${CMAKE_DL_LIBS})
+        hba_build_for_host_only(hba_clap_probe)
+    endif()
+    foreach(plugin IN LISTS plugins)
+        set(clap ${plugin}_CLAP)
+        if(APPLE)
+            set(path "$<TARGET_BUNDLE_DIR:${clap}>")
+        else()
+            set(path "$<TARGET_FILE:${clap}>")
+        endif()
+        get_target_property(checks ${plugin} HBA_CLAP_PROBE)
+        if(NOT checks)
+            set(checks "")
+        endif()
+        add_test(NAME "${clap} plays in a CLAP host" COMMAND hba_clap_probe "$<TARGET_FILE:${clap}>" "${path}" ${checks})
+    endforeach()
+endfunction()
+
+macro(hba_product_tests ns)
+    if(${ns}_BUILD_TESTS)
+        hba_enable_catch2_tests()
+        add_subdirectory(tests)
+        # What the `assertions` preset builds: the harness the ui.script tests run.
+        string(TOLOWER "${ns}" _hba_ns)
+        if(TARGET ${_hba_ns}-ui-snapshot)
+            add_custom_target(editor-harness DEPENDS ${_hba_ns}-ui-snapshot)
+        endif()
+        unset(_hba_ns)
+        get_property(_hba_plugin DIRECTORY PROPERTY HBA_PLUGIN)
+        if(_hba_plugin)
+            add_executable(hba_program_tests "${HBA_STUDIO_ROOT}/modules/plugin-host/tests/ProgramListTests.cpp"
+                                             "${HBA_STUDIO_ROOT}/modules/plugin-host/tests/AboutTests.cpp"
+                                             "${HBA_STUDIO_ROOT}/modules/plugin-host/tests/MidiLearnTests.cpp"
+                                             "${HBA_STUDIO_ROOT}/modules/plugin-host/tests/HostFormatTests.cpp"
+                                             "${HBA_STUDIO_ROOT}/modules/plugin-host/tests/StereoAnalysisTests.cpp"
+                                             "${HBA_STUDIO_ROOT}/modules/plugin-host/tests/UndoTests.cpp"
+                                             "${HBA_STUDIO_ROOT}/modules/plugin-host/tests/ModelEditTests.cpp"
+                                             "${HBA_STUDIO_ROOT}/modules/plugin-host/tests/RenderTests.cpp")
+            hba_build_for_host_only(hba_program_tests)
+            target_link_libraries(hba_program_tests PRIVATE ${_hba_plugin} hba_plugin_host_testing Catch2::Catch2WithMain)
+            hba_realtime_probe(hba_program_tests "${HBA_STUDIO_ROOT}/modules/plugin-host/tests/RenderTests.cpp")
+            # A product that can be released has a session it must open (factory/release/fixtures).
+            get_filename_component(_hba_key "${PROJECT_SOURCE_DIR}" NAME)
+            set(_hba_fixtures "${HBA_STUDIO_ROOT}/factory/release/fixtures")
+            if(EXISTS "${_hba_fixtures}/${_hba_key}.vststate")
+                target_sources(hba_program_tests PRIVATE "${HBA_STUDIO_ROOT}/modules/plugin-host/tests/RecallTests.cpp")
+                target_compile_definitions(hba_program_tests PRIVATE HBA_RECALL_KEY="${_hba_key}")
+            endif()
+            unset(_hba_key)
+            unset(_hba_fixtures)
+            catch_discover_tests(hba_program_tests DISCOVERY_MODE PRE_TEST)
+        endif()
+        unset(_hba_plugin)
+        hba_add_sealed_plugin_tests()
+        add_subdirectory("${HBA_STUDIO_ROOT}/cmake/test-budget" "${PROJECT_BINARY_DIR}/test-budget")
+    endif()
+endmacro()

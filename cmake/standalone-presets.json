@@ -1,0 +1,108 @@
+{
+  "version": 6,
+  "cmakeMinimumRequired": { "major": 3, "minor": 25, "patch": 0 },
+  "configurePresets": [
+    {
+      "name": "base",
+      "hidden": true,
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/${presetName}",
+      "cacheVariables": {
+        "CMAKE_EXPORT_COMPILE_COMMANDS": "ON",
+        "CMAKE_PROJECT_TOP_LEVEL_INCLUDES": "${sourceDir}/studio/cmake/StudioQuality.cmake"
+      }
+    },
+    {
+      "name": "engine",
+      "inherits": "base",
+      "displayName": "Core, engine and offline tools (no JUCE or Visage)",
+      "cacheVariables": { "CMAKE_BUILD_TYPE": "RelWithDebInfo", "HBA_ENGINE_ONLY": "ON" }
+    },
+    {
+      "name": "dev",
+      "inherits": "base",
+      "displayName": "Native development build",
+      "cacheVariables": { "CMAKE_BUILD_TYPE": "RelWithDebInfo", "CMAKE_OSX_ARCHITECTURES": "", "CMAKE_OSX_SYSROOT": "macosx" }
+    },
+    {
+      "name": "rtsan",
+      "displayName": "Ubuntu DSP with LLVM RealtimeSanitizer",
+      "inherits": "base",
+      "condition": { "type": "equals", "lhs": "${hostSystemName}", "rhs": "Linux" },
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "CMAKE_CXX_COMPILER": "clang++-22",
+        "CMAKE_C_COMPILER": "clang-22",
+        "CMAKE_CXX_FLAGS": "-fsanitize=realtime",
+        "HBA_RTSAN": "ON"
+      }
+    },
+    {
+      "name": "assertions",
+      "inherits": "base",
+      "displayName": "The editor with assertions on (Debug)",
+      "cacheVariables": { "CMAKE_BUILD_TYPE": "Debug", "CMAKE_OSX_ARCHITECTURES": "", "CMAKE_OSX_SYSROOT": "macosx" }
+    },
+    {
+      "name": "release",
+      "inherits": "base",
+      "displayName": "Release build",
+      "cacheVariables": { "CMAKE_BUILD_TYPE": "Release", "CMAKE_OSX_ARCHITECTURES": "arm64;x86_64" }
+    },
+    {
+      "name": "ci",
+      "inherits": "base",
+      "displayName": "CI check build (Release, no LTO)",
+      "cacheVariables": { "CMAKE_BUILD_TYPE": "Release", "HBA_LTO": "OFF" }
+    }
+  ],
+  "buildPresets": [
+    { "name": "lint", "configurePreset": "dev", "targets": ["studio-lint"] },
+    { "name": "rtsan", "configurePreset": "rtsan", "targets": ["realtime-engine"] },
+    { "name": "assertions", "configurePreset": "assertions", "targets": ["editor-harness"] },
+    { "name": "engine", "configurePreset": "engine" },
+    { "name": "dev", "configurePreset": "dev" },
+    { "name": "release", "configurePreset": "release" },
+    { "name": "ci", "configurePreset": "ci" }
+  ],
+  "testPresets": [
+    { "name": "tests", "hidden": true, "output": { "outputOnFailure": true, "outputJUnitFile": "junit.xml" }, "execution": { "timeout": 60, "jobs": 4 } },
+    { "name": "rtsan", "inherits": "tests", "configurePreset": "rtsan", "filter": { "include": { "label": "^realtime$" } }, "execution": { "noTestsAction": "error", "jobs": 4 } },
+    { "name": "assertions", "inherits": "tests", "configurePreset": "assertions", "filter": { "include": { "name": "^ui\\.script\\." } }, "execution": { "noTestsAction": "error", "jobs": 4 } },
+    { "name": "assertions-2x", "inherits": "assertions", "environment": { "HBA_DISPLAY_SCALE": "2" } },
+    { "name": "engine", "inherits": "tests", "configurePreset": "engine" },
+    { "name": "dev", "inherits": "tests", "configurePreset": "dev" },
+    { "name": "release", "inherits": "tests", "configurePreset": "release" },
+    { "name": "ci", "inherits": "tests", "configurePreset": "ci" }
+  ],
+  "workflowPresets": [
+    {
+      "name": "rtsan",
+      "displayName": "Build and check the instrumented DSP",
+      "steps": [
+        { "type": "configure", "name": "rtsan" },
+        { "type": "build", "name": "rtsan" },
+        { "type": "test", "name": "rtsan" }
+      ]
+    },
+    {
+      "name": "assertions",
+      "displayName": "Run the editor's scripted sessions with assertions on, at a display's scale of 1 and 2",
+      "steps": [
+        { "type": "configure", "name": "assertions" },
+        { "type": "build", "name": "assertions" },
+        { "type": "test", "name": "assertions" },
+        { "type": "test", "name": "assertions-2x" }
+      ]
+    },
+    {
+      "name": "check",
+      "displayName": "Build and test this product",
+      "steps": [
+        { "type": "configure", "name": "dev" },
+        { "type": "build", "name": "dev" },
+        { "type": "test", "name": "dev" }
+      ]
+    }
+  ]
+}
