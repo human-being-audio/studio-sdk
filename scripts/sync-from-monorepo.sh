@@ -21,6 +21,7 @@ fi
 
 rsync -a --delete \
   --exclude='StandaloneProduct.cmake' \
+  --exclude='StandaloneProduct.h.in' \
   --exclude='FetchModel.cmake' \
   --exclude='standalone-presets.json' \
   --exclude='.DS_Store' \

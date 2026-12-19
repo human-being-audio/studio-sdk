@@ -23,8 +23,16 @@ function(hba_standalone_product)
         set(HBA_${key} "${HBA_${key}}" PARENT_SCOPE)
     endforeach()
 
+    string(JSON _source_type ERROR_VARIABLE _source_absent TYPE "${meta}" source)
+    if(NOT _source_absent AND _source_type STREQUAL "STRING")
+        string(JSON HBA_source GET "${meta}" source)
+    else()
+        set(HBA_source "https://github.com/human-being-audio/${slug}")
+    endif()
+    set(HBA_source "${HBA_source}" PARENT_SCOPE)
+
     hba_product_programs("${PROJECT_SOURCE_DIR}/presets")
-    configure_file("${studio_root}/cmake/Product.h.in" "studio/Product.h" @ONLY)
+    configure_file("${CMAKE_CURRENT_FUNCTION_LIST_DIR}/StandaloneProduct.h.in" "studio/Product.h" @ONLY)
     juce_add_binary_data(hba_studio_art HEADER_NAME HbaStudioArt.h NAMESPACE HbaStudioArt
         SOURCES "${studio_root}/design/studio/mark.png")
     add_library(hba_studio_ui INTERFACE)

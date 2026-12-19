@@ -1,0 +1,46 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  modules-macos:
+    name: Shared C++ modules · macOS
+    runs-on: macos-15
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install Ninja
+        run: brew install ninja
+
+      - name: Configure & Build modules
+        run: |
+          cmake -S modules -B build/modules -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo
+          cmake --build build/modules --parallel
+
+      - name: Run 503 modules tests
+        run: ctest --test-dir build/modules --output-on-failure -j 4
+
+  modules-linux:
+    name: Shared C++ modules · Ubuntu 26.04 (clang-22)
+    runs-on: ubuntu-26.04
+    timeout-minutes: 20
+    env:
+      CC: clang-22
+      CXX: clang++-22
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install build tools
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends clang-22 cmake ninja-build
+
+      - name: Configure & Build modules
+        run: |
+          cmake -S modules -B build/modules -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo
+          cmake --build build/modules --parallel
+
+      - name: Run 503 modules tests
+        run: ctest --test-dir build/modules --output-on-failure -j 4
